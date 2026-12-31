@@ -1,12 +1,14 @@
-import { ACESFilmicToneMapping, PCFShadowMap, Scene, Timer, Vector3, WebGLRenderer } from 'three';
+import { ACESFilmicToneMapping, PCFShadowMap, Scene, Timer, Vector3, WebGLRenderer, type Object3D } from 'three';
 import { AssetFactory } from '../assets/AssetFactory';
 import { DemonEntity } from '../entities/DemonEntity';
 import { HorsePlayer } from '../entities/HorsePlayer';
+import { Projectiles } from '../entities/Projectiles';
 import { RopeTether } from '../entities/RopeTether';
 import type { CompassMark } from '../ui/Compass';
-import { DELIVERY_LINES, Dialogues, OPENING_LINES } from '../ui/Dialogues';
+import { DELIVERY_LINES, Dialogues, FALL_LINES, OPENING_LINES } from '../ui/Dialogues';
 import { HUD } from '../ui/HUD';
 import { Menus } from '../ui/Menus';
+import { el } from '../ui/dom';
 import { TouchControls } from '../ui/TouchControls';
 import { Altar } from '../world/Altar';
 import { Atmosphere } from '../world/Atmosphere';
@@ -20,7 +22,8 @@ import { createWorldUniforms } from '../world/Shading';
 import { Terrain } from '../world/Terrain';
 import { AudioManager } from './AudioManager';
 import { CameraRig } from './CameraRig';
-import { HORSE, MAX_DT, QUALITY, TENSION_MAX, ZONES } from './Config';
+import { BOW, HORSE, HUNTS, MAX_DT, PLAYER, QUALITY, TENSION_MAX, ZONES } from './Config';
+import { CombatDirector } from './CombatDirector';
 import { HuntDirector } from './HuntDirector';
 import { InputManager } from './InputManager';
 import { clamp, damp, smoothstep } from './MathUtils';
@@ -33,6 +36,7 @@ export class GameEngine {
   readonly rope: RopeTether;
   readonly hunts: HuntDirector;
   readonly input: InputManager;
+  readonly combat: CombatDirector;
   playTime = 0;
 
   private readonly renderer: WebGLRenderer;
@@ -49,6 +53,9 @@ export class GameEngine {
   private readonly entity: DemonEntity;
   private readonly dust = new Particles(420, false);
   private readonly sparks = new Particles(520, true);
+  private readonly flames = new Particles(900, true);
+  private readonly projectiles: Projectiles;
+  private readonly fallScreen = el('div', 'fall');
   private readonly cameraRig: CameraRig;
   private readonly audio = new AudioManager();
   private readonly settings: SettingsData = loadSettings();
@@ -67,6 +74,10 @@ export class GameEngine {
   private flare = 0;
   private ambientClock = 0;
   private rideHintTime = 0;
+  private fallTime = 0;
+  private falls = 0;
+  private weakSmoke = 0;
+  private readonly aim = new Vector3();
   private readonly view = new Vector3();
   private readonly eye = new Vector3();
   private readonly look = new Vector3();
@@ -127,11 +138,44 @@ export class GameEngine {
     this.hunts.onLock = () => this.audio.lockOn();
     this.hunts.onStruggle = (pitch) => this.audio.cry(pitch, 0.7);
     this.cameraRig = new CameraRig(this.terrain);
+    this.projectiles = new Projectiles(this.scene, assets, this.uniforms, this.terrain, obstacles, this.flames, this.dust, {
+      onArrowHit: (at, damage) => {
+        const c = this.hunts.creature;
+        if (!c) return;
+        this.audio.arrowHit();
+        this.spark(at, 14, 6, 0xff8a4a);
+        this.combat.strike(c, damage);
+      },
+      onExplosion: (at) => {
+        const d = at.distanceTo(this.horse.position);
+        this.audio.explosion(clamp(1.15 - d / 90, 0.15, 1));
+        this.cameraRig.addShake(0.5 * (1 - smoothstep(4, 40, d)));
+        if (this.state.is('PLAYING_RIDING') && this.combat.blast(at, this.horse)) this.horse.stagger(0.4, 0.6);
+      },
+    });
+    this.combat = new CombatDirector(this.projectiles, {
+      onDraw: () => this.audio.drawBow(),
+      onRelease: (power) => this.audio.releaseBow(power),
+      onInhale: (c) => {
+        this.audio.inhale();
+        this.audio.cry(c.stats.voicePitch * 0.8, 0.45);
+      },
+      onSpit: () => this.audio.spit(),
+      onHurt: () => {
+        this.audio.hurt();
+        this.cameraRig.addShake(0.5);
+      },
+      onWeakened: (c) => {
+        this.audio.weakened();
+        this.audio.cry(c.stats.voicePitch * 0.75, 1);
+        this.hud.notify('Ela cedeu. Troque o arco pelo laço');
+      },
+    });
 
     this.scene.add(
       this.atmosphere.group, this.terrain.group, this.boundary.group, this.foliage.group, this.altar.group,
       ...this.zones.map((z) => z.group), this.birds.mesh, this.entity.group, this.horse.rig.root, this.rope.group,
-      this.dust.points, this.sparks.points,
+      this.dust.points, this.sparks.points, this.flames.points,
     );
 
     // ---- interface e entrada
@@ -151,7 +195,7 @@ export class GameEngine {
       this.hud.muteButton.blur();
     });
     this.dialogues.onLine = (seconds) => this.audio.voice(seconds);
-    host.append(this.hud.root, this.dialogues.root, this.menus.root, this.hud.muteButton);
+    host.append(this.fallScreen, this.hud.root, this.dialogues.root, this.menus.root, this.hud.muteButton);
     if (this.touch) {
       host.append(this.touch.root);
       host.classList.add('is-touch');
@@ -167,6 +211,21 @@ export class GameEngine {
     this.resetWorld();
     this.menus.show('title');
     this.titleCamera(100);
+    this.warmUp();
+  }
+
+  /** Desenha uma vez tudo o que começa escondido, para o primeiro disparo não travar compilando shaders. */
+  private warmUp(): void {
+    const hidden: Object3D[] = [];
+    for (const root of [this.projectiles.group, this.horse.rig.root, this.rope.group]) {
+      root.traverse((o) => { if (!o.visible) hidden.push(o); });
+    }
+    const culled = hidden.filter((o) => o.frustumCulled);
+    hidden.forEach((o) => { o.visible = true; o.traverse((c) => { if (c.frustumCulled) culled.push(c); }); });
+    culled.forEach((o) => { o.frustumCulled = false; });
+    this.render();
+    hidden.forEach((o) => { o.visible = false; });
+    culled.forEach((o) => { o.frustumCulled = true; });
   }
 
   start(): void {
@@ -199,6 +258,7 @@ export class GameEngine {
         this.titleCamera(dt);
         break;
       case 'PLAYING_RIDING': this.ride(dt); break;
+      case 'FALLEN': this.fall(dt); break;
       case 'ALTAR_DELIVERY': this.deliver(dt); break;
       default:
         this.horse.coast(dt);
@@ -224,7 +284,8 @@ export class GameEngine {
     this.audio.dispose();
     this.hud.dispose();
     this.hunts.clearCreature();
-    for (const d of [this.rope, this.horse, this.entity, this.birds, this.foliage, this.altar, this.boundary, this.atmosphere, this.terrain, this.dust, this.sparks, ...this.zones]) d.dispose();
+    this.projectiles.dispose();
+    for (const d of [this.flames, this.rope, this.horse, this.entity, this.birds, this.foliage, this.altar, this.boundary, this.atmosphere, this.terrain, this.dust, this.sparks, ...this.zones]) d.dispose();
     this.uniforms.uNoise.value.dispose();
     this.renderer.dispose();
     this.host.replaceChildren();
@@ -250,6 +311,8 @@ export class GameEngine {
     if (next === 'INTRO' && previous !== 'PAUSED') this.menus.startIntro();
     if (next === 'CREDITS') this.input.unlock();
     if (next === 'ALTAR_DELIVERY' && previous !== 'PAUSED') this.beginDelivery();
+    if (next === 'FALLEN' && previous !== 'PAUSED') this.beginFall();
+    this.fallScreen.classList.toggle('on', next === 'FALLEN' || (next === 'PAUSED' && previous === 'FALLEN'));
     if (riding && previous !== 'PAUSED') this.cameraRig.snap(this.horse);
   }
 
@@ -282,12 +345,15 @@ export class GameEngine {
     this.rope.release();
     this.rope.cooldown = 0;
     this.horse.reset();
+    this.combat.reset();
     this.hunts.restart();
     this.atmosphere.setStage(0, true);
     this.audio.stage = 0;
     this.dialogues.clear();
     this.dust.clear();
     this.sparks.clear();
+    this.flames.clear();
+    this.falls = 0;
     this.playTime = this.deliveryTime = this.flare = this.rideHintTime = 0;
   }
 
@@ -326,25 +392,90 @@ export class GameEngine {
     creature?.update(dt, horse.position, this.altar.position);
     horse.rig.root.updateMatrixWorld(true);
     creature?.rig.root.updateMatrixWorld(true);
+    this.projectiles.update(dt, creature);
     rope.update(dt, horse, this.cameraRig.camera.position);
 
-    const catching = creature?.catchable ?? false;
-    const interest = creature && (rope.attached || catching) ? creature.position : null;
+    const interest = creature && (rope.attached || creature.huntable) ? creature.position : null;
     const lookBack = input.lookAtCreature && rope.attached;
     this.cameraRig.follow(dt, horse, input.consumeLook(), rope.attached && !lookBack ? null : interest, lookBack, rope.attached);
     hunts.updateLock(dt, this.cameraRig.camera.position, this.cameraRig.forward, horse);
 
-    if (input.consume('lasso') && rope.ready && !hunts.finished) {
+    const press = input.consume('lasso');
+    const bow = hunts.mode === 'bow' && !hunts.finished && !rope.attached;
+    // O arco só sai das costas quando há o que caçar por perto.
+    const inReach = bow && creature !== null && creature.position.distanceTo(horse.position) < BOW.RANGE * 1.25;
+    this.aim.copy(this.cameraRig.camera.position).addScaledVector(this.cameraRig.forward, hunts.lock !== 'none' && creature ? creature.position.distanceTo(this.cameraRig.camera.position) : 60);
+    if (inReach) this.combat.updateBow(dt, input.primaryHeld, horse, creature, this.aim, hunts.lock === 'locked');
+    else this.combat.lower(horse);
+    this.combat.update(dt, horse, creature);
+    if (creature) this.creatureEffects(dt, creature);
+
+    if (press && !bow && rope.ready && !hunts.finished) {
       this.audio.throwLasso();
       if (hunts.lock === 'locked' && creature) rope.throwAt(creature);
       else rope.throwMiss(this.cameraRig.forward);
     }
-    horse.armPose = rope.state === 'idle' ? (hunts.lock === 'locked' ? 'ready' : 'reins') : 'aim';
-    horse.aimPoint.copy(rope.tip);
+    if (rope.state !== 'idle') {
+      horse.armPose = 'aim';
+      horse.aimPoint.copy(rope.tip);
+    } else if (inReach) {
+      horse.armPose = 'bow';
+      horse.aimPoint.copy(hunts.lock === 'locked' ? creature.position : this.aim);
+    } else {
+      horse.armPose = hunts.lock === 'locked' ? 'ready' : 'reins';
+      if (creature) horse.aimPoint.copy(creature.position);
+    }
+    if (this.touch) this.touch.label = bow ? 'Arco' : 'Laço';
 
     if (rope.attached && rope.tension > 72 && Math.random() < 0.4) this.spark(horse.hand, 1, 4);
-    if (hunts.canDeliver(horse)) this.state.go('ALTAR_DELIVERY');
     this.updateHud();
+    if (this.combat.fallen) this.state.go('FALLEN');
+    else if (hunts.canDeliver(horse)) this.state.go('ALTAR_DELIVERY');
+  }
+
+  /** Boca acesa antes do sopro e fumaça quando já não aguenta mais. */
+  private creatureEffects(dt: number, c: NonNullable<HuntDirector['creature']>): void {
+    if (c.fireGlow > 0) {
+      const m = c.rig.jaw.getWorldPosition(this.view);
+      this.flames.emit({
+        x: m.x, y: m.y, z: m.z, vx: c.velocity.x, vy: c.velocity.y, vz: c.velocity.z,
+        life: 0.16, size: 1.2 + 3.4 * c.fireGlow, grow: 0.7, alpha: 0.5 + 0.5 * c.fireGlow, color: 0xff8a2c,
+      });
+    }
+    this.weakSmoke += dt;
+    if (c.weak && c.state !== 'offered' && this.weakSmoke > 0.07) {
+      this.weakSmoke = 0;
+      this.dust.emit({
+        x: c.position.x + (Math.random() - 0.5), y: c.position.y, z: c.position.z + (Math.random() - 0.5),
+        vx: c.velocity.x * 0.2, vy: 0.8, vz: c.velocity.z * 0.2, life: 1.5, size: 0.9, grow: 3, alpha: 0.32, color: 0x3a3230, drag: 0.6,
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------- queda e retorno
+
+  private beginFall(): void {
+    this.fallTime = 0;
+    this.rope.release();
+    this.horse.armPose = 'reins';
+    this.combat.lower(this.horse);
+    this.dialogues.clear();
+    this.dialogues.say([FALL_LINES[this.falls % FALL_LINES.length]!]);
+    this.falls++;
+  }
+
+  private fall(dt: number): void {
+    this.fallTime += dt;
+    this.horse.coast(dt);
+    this.projectiles.update(dt, null);
+    if (this.fallTime < PLAYER.FALL_TIME) return;
+    const zone = ZONES[HUNTS[this.hunts.delivered]?.zone ?? 0]!;
+    const { x, z } = PLAYER.RESPAWN;
+    this.combat.reset();
+    this.flames.clear();
+    this.hunts.begin();
+    this.horse.place(x, z, Math.atan2(zone.x - x, zone.z - z));
+    this.state.go('PLAYING_RIDING');
   }
 
   private hint(): string {
@@ -358,8 +489,14 @@ export class GameEngine {
     }
     if (hunts.finished) return '';
     if (hunts.creature?.state === 'escaping') return 'Ela fugiu. Espere que volte ao farol verde';
+    if (hunts.mode === 'bow' && hunts.creature) {
+      if (this.combat.charge > 0) return 'Fogo! Mude de direção';
+      if (hunts.lock === 'locked') return this.combat.draw >= 1 ? 'Solte!' : touch ? 'Segure Arco e solte' : 'Segure o clique e solte para atirar';
+      if (hunts.lock === 'near') return 'Mire na criatura para enfraquecê-la';
+    }
     if (hunts.lock === 'locked') return touch ? 'Toque em Laço' : 'Clique para laçar';
     if (hunts.lock === 'near') return 'Mire na criatura';
+    if (hunts.creature?.catchable) return 'Ela está fraca. Chegue perto e lace';
     if (this.rideHintTime < 5) return touch ? 'Use o direcional para cavalgar' : 'W acelera, A e D viram, Shift dispara';
     if (hunts.delivered === 0) return 'Siga a luz verde';
     return '';
@@ -387,7 +524,16 @@ export class GameEngine {
         lockScreen = { x: (p.x * 0.5 + 0.5) * this.width, y: (0.5 - p.y * 0.5) * this.height, size: clamp((this.height * 7) / distance, 54, 260) };
       }
     }
+    const c = hunts.creature;
+    const { combat } = this;
+    const fighting = c !== null && c.huntable && c.position.distanceTo(from) < 130;
+    const wounded = 1 - smoothstep(0, 0.35, combat.health / PLAYER.HEALTH);
     this.hud.update({
+      health: combat.health / PLAYER.HEALTH,
+      pain: Math.max(1 - smoothstep(0, 0.9, combat.sinceHurt), wounded * 0.6),
+      foe: fighting ? { name: c.stats.name, health: c.health / c.stats.health, weak: c.weak } : null,
+      mode: hunts.mode,
+      draw: combat.draw,
       bearing: Math.atan2(f.x, -f.z),
       marks,
       stamina: horse.stamina / HORSE.STAMINA_MAX,
@@ -403,6 +549,7 @@ export class GameEngine {
 
   private beginDelivery(): void {
     this.deliveryTime = 0;
+    this.combat.lower(this.horse);
     this.deliveryLanded = false;
     this.hunts.offer();
     this.hunts.lock = 'none';
@@ -431,6 +578,8 @@ export class GameEngine {
   private landDelivery(): void {
     this.deliveryLanded = true;
     this.spark(this.view.set(0, this.altar.position.y + 14, 0), 150, 16, 0xff7a55);
+    this.projectiles.clear();
+    this.combat.calm();
     this.hunts.complete();
     this.audio.stage = this.hunts.delivered;
     this.audio.deliver(this.hunts.delivered);
@@ -478,6 +627,7 @@ export class GameEngine {
     this.emitAmbient(dt);
     this.dust.update(dt, this.renderer.domElement.height);
     this.sparks.update(dt, this.renderer.domElement.height);
+    this.flames.update(dt, this.renderer.domElement.height);
     this.audio.update(dt, this.horse.speed, this.rope.attached ? this.rope.tension : null);
   }
 

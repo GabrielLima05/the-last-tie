@@ -1,6 +1,6 @@
 import { Vector3 } from 'three';
 import type { AssetFactory, CreatureRig } from '../assets/AssetFactory';
-import { CREATURES, TETHER, type CreatureKind, type CreatureStats } from '../core/Config';
+import { CREATURES, TETHER, WEAKNESS, type CreatureKind, type CreatureStats } from '../core/Config';
 import { clamp, damp, dampAngle, lerp, smoothstep, wrapAngle } from '../core/MathUtils';
 import type { Terrain } from '../world/Terrain';
 
@@ -16,6 +16,11 @@ export class FlyingCreature {
   state: CreatureState = 'patrol';
   /** 0..1: força do puxão atual enquanto laçada. */
   burst = 0;
+  health: number;
+  /** 0..1: fogo se juntando na boca. */
+  fireGlow = 0;
+  /** Para onde a cabeça se vira quando está com raiva. */
+  glare: Vector3 | null = null;
   /** Chamado no começo de cada puxão, para o grito. */
   onStruggle: (() => void) | null = null;
 
@@ -29,12 +34,16 @@ export class FlyingCreature {
   private escapeLeft = 0;
   private offeredFor = 0;
   private jawOpen = 0;
+  private flinch = 0;
+  private fatigue = 0;
+  private gazeYaw = 0;
   private readonly force = new Vector3();
   private readonly target = new Vector3();
   private readonly collarWorld = new Vector3();
 
   constructor(kind: CreatureKind, assets: AssetFactory, private readonly terrain: Terrain, private readonly home: Vector3) {
     this.stats = CREATURES[kind];
+    this.health = this.stats.health;
     this.rig = assets.createCreature(kind);
     this.rig.root.scale.setScalar(this.stats.scale);
     this.rig.root.rotation.order = 'YXZ';
@@ -45,7 +54,21 @@ export class FlyingCreature {
     this.pose(0.016);
   }
 
-  get catchable(): boolean { return this.state === 'patrol'; }
+  /** Está voando livre: pode levar flechada. */
+  get huntable(): boolean { return this.state === 'patrol'; }
+  get weak(): boolean { return this.health <= this.stats.health * WEAKNESS.THRESHOLD; }
+  get catchable(): boolean { return this.huntable && this.weak; }
+
+  /** Flechada. Devolve true no golpe que a enfraquece. */
+  hurt(damage: number): boolean {
+    const before = this.weak;
+    this.health = Math.max(this.stats.health * WEAKNESS.FLOOR, this.health - damage);
+    this.jawOpen = 0.8;
+    this.flinch = 1;
+    return this.weak && !before;
+  }
+
+  roar(): void { this.jawOpen = 1.2; }
 
   /** Ponto em que o laço prende, no pescoço. */
   get collar(): Vector3 { return this.rig.collar.getWorldPosition(this.collarWorld); }
@@ -61,6 +84,7 @@ export class FlyingCreature {
 
   escape(from: Vector3): void {
     this.state = 'escaping';
+    this.health = Math.max(this.health, this.stats.health * WEAKNESS.ESCAPE_HEALTH);
     this.burst = 0;
     this.jawOpen = 1;
     this.escapeLeft = lerp(TETHER.ESCAPE_MIN, TETHER.ESCAPE_MAX, Math.random());
@@ -109,11 +133,12 @@ export class FlyingCreature {
   private patrol(dt: number, player: Vector3): void {
     const s = this.stats;
     const near = 1 - smoothstep(20, 48, Math.hypot(player.x - this.position.x, player.z - this.position.z));
-    const speed = s.cruiseSpeed + s.flee * near;
+    this.fatigue = damp(this.fatigue, this.weak ? 1 : 0, 1.2, dt);
+    const speed = (s.cruiseSpeed + s.flee * near) * lerp(1, WEAKNESS.SPEED, this.fatigue);
     const angle = Math.atan2(this.position.z - this.home.z, this.position.x - this.home.x) - 0.42;
     const r = s.orbitRadius + s.weave * Math.sin(this.time * s.weaveRate);
     const t = this.target.set(this.home.x + Math.cos(angle) * r, 0, this.home.z + Math.sin(angle) * r);
-    t.y = this.terrain.heightAt(this.position.x, this.position.z) + s.altitude + s.altitudeSwing * Math.sin(this.time * 0.6);
+    t.y = this.terrain.heightAt(this.position.x, this.position.z) + s.altitude * lerp(1, WEAKNESS.ALTITUDE, this.fatigue) + s.altitudeSwing * Math.sin(this.time * 0.6);
     this.steerTo(t, speed, 1.9, dt);
     this.burst = 0;
   }
@@ -189,17 +214,21 @@ export class FlyingCreature {
     this.pitch = damp(this.pitch, -Math.atan2(v.y, Math.max(flat, 6)) * 0.8 - this.burst * 0.35, 4, dt);
     this.bank = damp(this.bank, clamp(-turn * 0.6, -0.85, 0.85) + (caught ? 0.22 * Math.sin(this.time * 2.3) : 0), 4, dt);
 
+    this.flinch = damp(this.flinch, 0, 3.5, dt);
+    let gaze = 0;
+    if (this.glare && this.state === 'patrol') gaze = clamp(wrapAngle(Math.atan2(this.glare.x - this.position.x, this.glare.z - this.position.z) - this.yaw), -1.9, 1.9);
+    this.gazeYaw = damp(this.gazeYaw, gaze, 4, dt);
     const effort = caught ? 10 + this.burst * 6 : this.state === 'escaping' ? 13 : this.state === 'offered' ? 9 : 5.2 + Math.max(0, v.y) * 0.5;
     this.flapRate = damp(this.flapRate, effort, 4, dt);
     this.flap += this.flapRate * dt;
     const f = this.flap;
     // Em patrulha alterna batidas e planeio.
-    const glide = this.state === 'patrol' ? smoothstep(0.1, 0.75, Math.sin(this.time * 0.65)) : 0;
+    const glide = this.state === 'patrol' && !this.weak ? smoothstep(0.1, 0.75, Math.sin(this.time * 0.65)) : 0;
     const beat = Math.sin(f);
 
     root.position.copy(this.position);
     root.position.y -= beat * 0.16 * this.stats.scale * (1 - glide);
-    root.rotation.set(this.pitch, this.yaw, this.bank);
+    root.rotation.set(this.pitch, this.yaw, this.bank + this.flinch * 0.5 * Math.sin(this.time * 22) + (this.weak && !caught ? 0.13 * Math.sin(this.time * 3.1) : 0));
 
     for (const w of wings) {
       w.inner.rotation.z = lerp(0.18 + beat * 0.62, 0.16 + 0.03 * Math.sin(this.time * 2), glide);
@@ -209,11 +238,12 @@ export class FlyingCreature {
     body.rotation.x = 0.05 * Math.cos(f) * (1 - glide);
     neck.forEach((n, i) => {
       n.rotation.x = -0.16 + (i === 2 ? 0.28 : 0) - 0.04 * Math.sin(f - i * 0.6) - this.burst * 0.14;
-      n.rotation.y = clamp(turn * 0.12, -0.3, 0.3) + (caught ? 0.17 * Math.sin(this.time * 4.1 - i) : 0.04 * Math.sin(this.time - i));
+      n.rotation.y = clamp(turn * 0.12, -0.3, 0.3) + (caught ? 0.17 * Math.sin(this.time * 4.1 - i) : 0.04 * Math.sin(this.time - i)) + this.gazeYaw * 0.24;
     });
-    head.rotation.x = 0.2 - this.pitch * 0.3;
+    head.rotation.x = 0.2 - this.pitch * 0.3 + Math.abs(this.gazeYaw) * 0.12;
+    head.rotation.y = this.gazeYaw * 0.3;
     this.jawOpen = damp(this.jawOpen, 0, 1.4, dt);
-    jaw.rotation.x = 0.06 + this.jawOpen * 0.6;
+    jaw.rotation.x = 0.06 + Math.max(this.jawOpen, this.fireGlow) * 0.6;
     tail.forEach((s, i) => {
       s.rotation.x = 0.05 + 0.07 * Math.sin(f - 1 - i * 0.55) * (1 - glide * 0.6);
       s.rotation.y = 0.11 * Math.sin(this.time * (caught ? 5 : 1.7) - i * 0.65) - clamp(turn * 0.09, -0.2, 0.2);

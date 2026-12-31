@@ -33,6 +33,8 @@ export class RopeTether {
   private progress = 0;
   private time = 0;
   private extraTension = 0;
+  /** Corda ainda por recolher: quem laça de longe não a rompe no primeiro instante. */
+  private payout = 0;
   private readonly end = new Vector3();
   private readonly missDir = new Vector3();
   private readonly force = new Vector3();
@@ -108,6 +110,7 @@ export class RopeTether {
         if (this.progress >= 1) {
           this.state = 'attached';
           this.tension = 25;
+          this.payout = Math.max(0, this.length - TETHER_REST_LENGTH);
           this.snagTime = this.extraTension = 0;
           this.creature!.catch();
           this.events.onAttach(this.creature!);
@@ -154,7 +157,10 @@ export class RopeTether {
     this.dir.divideScalar(Math.max(this.length, 0.01));
 
     // Mola só em tração: a corda não empurra.
-    const stretch = Math.max(0, this.length - TETHER_REST_LENGTH);
+    this.payout = Math.max(0, this.payout - TETHER.REEL_IN * dt);
+    const length = this.length - this.payout;
+    // A mola usa o comprimento real (é o que recolhe a criatura); só a tensão desconta a folga.
+    const stretch = clamp(this.length - TETHER_REST_LENGTH, 0, this.payout > 0 ? 22 : Infinity);
     if (stretch > 0) {
       const closing = c.velocity.dot(this.dir) - horse.velocity.dot(this.dir);
       const magnitude = Math.max(0, stretch * TETHER.SPRING - closing * TETHER.DAMPING);
@@ -163,9 +169,9 @@ export class RopeTether {
       horse.addRopeForce(this.force.negate());
     }
 
-    const ratio = stretch / (TETHER_MAX_LENGTH - TETHER_REST_LENGTH);
+    const ratio = Math.max(0, length - TETHER_REST_LENGTH) / (TETHER_MAX_LENGTH - TETHER_REST_LENGTH);
     let goal = TETHER.BASE_TENSION + TETHER.STRETCH_TENSION * Math.min(1, ratio) ** 1.15
-      + Math.max(0, this.length - TETHER_MAX_LENGTH) * TETHER.OVERSTRETCH_TENSION
+      + Math.max(0, length - TETHER_MAX_LENGTH) * TETHER.OVERSTRETCH_TENSION
       + TETHER.BURST_TENSION * c.burst * smoothstep(0.1, 0.6, ratio);
 
     const hit = this.obstacles.ropeHit(hand.x, hand.y, hand.z, collar.x, collar.y, collar.z);

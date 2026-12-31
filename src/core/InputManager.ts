@@ -30,6 +30,8 @@ export class InputManager {
   private touchSprint = false;
   private touchLookBack = false;
   private rightMouse = false;
+  private leftMouse = false;
+  private touchPrimary = false;
   /** O navegador recusou o PointerLock: cliques viram laço mesmo sem trava. */
   private lockDenied = false;
 
@@ -44,7 +46,7 @@ export class InputManager {
     surface.addEventListener('pointerdown', (e) => this.pointerDown(e), { signal });
     surface.addEventListener('pointermove', (e) => this.pointerMove(e), { signal });
     surface.addEventListener('pointerup', (e) => this.pointerUp(e), { signal });
-    surface.addEventListener('pointercancel', () => { this.dragId = null; }, { signal });
+    surface.addEventListener('pointercancel', () => { this.dragId = null; this.leftMouse = false; }, { signal });
   }
 
   get locked(): boolean { return document.pointerLockElement === this.surface; }
@@ -63,6 +65,9 @@ export class InputManager {
   get sprint(): boolean { return this.any('ShiftLeft', 'ShiftRight') || this.touchSprint; }
   get lookAtCreature(): boolean { return this.any('KeyC') || this.rightMouse || this.touchLookBack; }
 
+  /** Botão de ação segurado: puxa a corda do arco. */
+  get primaryHeld(): boolean { return this.leftMouse || this.touchPrimary || this.any('KeyF'); }
+
   consume(action: Action): boolean { return this.queue.delete(action); }
 
   consumeLook(): { x: number; y: number } {
@@ -74,6 +79,7 @@ export class InputManager {
 
   /** Descarta apertos antigos ao trocar de tela. */
   flush(): void {
+    this.leftMouse = false;
     this.queue.clear();
     this.lookX = 0;
     this.lookY = 0;
@@ -82,6 +88,7 @@ export class InputManager {
   press(action: Action): void { this.queue.add(action); }
   setTouchStick(x: number, y: number): void { this.touchX = x; this.touchY = y; }
   setTouchSprint(on: boolean): void { this.touchSprint = on; }
+  setTouchPrimary(on: boolean): void { this.touchPrimary = on; }
   setTouchLookBack(on: boolean): void { this.touchLookBack = on; }
 
   private get wantsLock(): boolean {
@@ -113,7 +120,7 @@ export class InputManager {
 
   private releaseAll(): void {
     this.held.clear();
-    this.rightMouse = false;
+    this.rightMouse = this.leftMouse = false;
     this.dragId = null;
   }
 
@@ -133,7 +140,7 @@ export class InputManager {
       this.lockDenied = false;
       return;
     }
-    this.rightMouse = false;
+    this.rightMouse = this.leftMouse = false;
     if (this.releasing) this.releasing = false;
     else this.onPointerReleased?.();
   }
@@ -142,13 +149,19 @@ export class InputManager {
     if (!this.gameplay) return;
     if (e.button === 2) { this.rightMouse = true; return; }
     if (e.button !== 0) return;
-    if (this.locked) { this.queue.add('lasso'); return; }
+    if (this.locked) {
+      this.leftMouse = true;
+      this.queue.add('lasso');
+      return;
+    }
     if (this.wantsLock && e.pointerType === 'mouse') {
       const firstTry = !this.lockDenied;
       void this.lock();
       if (firstTry) return;
     }
     this.dragId = e.pointerId;
+    // Sem trava, segurar e arrastar puxa o arco e mira ao mesmo tempo; no toque há um botão próprio.
+    this.leftMouse = e.pointerType !== 'touch';
     this.dragDistance = 0;
     this.dragX = e.clientX;
     this.dragY = e.clientY;
@@ -176,6 +189,7 @@ export class InputManager {
 
   private pointerUp(e: PointerEvent): void {
     if (e.button === 2) { this.rightMouse = false; return; }
+    if (e.button === 0) this.leftMouse = false;
     if (this.dragId !== e.pointerId) return;
     this.dragId = null;
     if (this.gameplay && this.dragDistance <= CLICK_SLOP && e.pointerType !== 'touch') this.queue.add('lasso');

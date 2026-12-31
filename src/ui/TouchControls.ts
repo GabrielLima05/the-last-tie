@@ -9,6 +9,7 @@ export class TouchControls {
   readonly root = el('div', 'touch');
   static readonly supported = (): boolean => matchMedia('(pointer: coarse)').matches;
   private readonly knob = el('i');
+  private readonly action: HTMLElement;
   private stickId: number | null = null;
 
   constructor(private readonly input: InputManager, onPause: () => void) {
@@ -27,9 +28,13 @@ export class TouchControls {
       for (const type of ['pointerup', 'pointercancel'] as const) b.addEventListener(type, () => { b.classList.remove('down'); set(false); });
       return b;
     };
+    this.action = hold('Laço', 'lasso', (on) => {
+      input.setTouchPrimary(on);
+      if (on) input.press('lasso');
+    });
     this.root.append(
       stick,
-      hold('Laço', 'lasso', (on) => { if (on) input.press('lasso'); }),
+      this.action,
       hold('Saltar', 'jump', (on) => { if (on) input.press('jump'); }),
       hold('Disparar', 'sprint', (on) => input.setTouchSprint(on)),
       hold('Ver', 'look', (on) => input.setTouchLookBack(on)),
@@ -37,10 +42,14 @@ export class TouchControls {
     );
   }
 
+  /** O mesmo botão serve ao arco e ao laço. */
+  set label(text: string) { if (this.action.textContent !== text) this.action.textContent = text; }
+
   set visible(on: boolean) {
     this.root.classList.toggle('on', on);
     if (!on) {
       this.resetStick();
+      this.input.setTouchPrimary(false);
       this.input.setTouchSprint(false);
       this.input.setTouchLookBack(false);
     }

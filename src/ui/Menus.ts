@@ -18,7 +18,8 @@ const CONTROLS: readonly (readonly [string, string])[] = [
   ['Shift', 'disparada (gasta vigor)'],
   ['Espaço', 'saltar'],
   ['Mouse', 'olhar e mirar'],
-  ['Clique ou F', 'lançar o laço'],
+  ['Segurar clique ou F', 'puxar o arco; solte para atirar'],
+  ['Clique ou F', 'laçar a criatura enfraquecida'],
   ['C ou botão direito', 'olhar para a criatura'],
   ['Esc ou P', 'pausar'],
 ];

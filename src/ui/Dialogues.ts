@@ -9,7 +9,14 @@ export const INTRO_CARDS: readonly string[] = [
 export const OPENING_LINES: readonly string[] = [
   'Cavaleiro. Você voltou.',
   'Posso devolver o que se perdeu. Mas preciso de vidas que ainda voam.',
-  'Siga a luz verde e traga-me a primeira. Viva.',
+  'Siga a luz verde. Ela cospe fogo, e você tem um arco.',
+  'Canse-a com flechas. Depois lace-a e traga-a. Viva.',
+];
+
+export const FALL_LINES: readonly string[] = [
+  'Ainda não, cavaleiro. Levante-se.',
+  'O fogo não é o seu fim. Eu decido qual é.',
+  'De novo. A terra ainda espera.',
 ];
 
 /** Falas da entidade depois de cada entrega. */

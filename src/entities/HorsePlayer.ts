@@ -1,5 +1,6 @@
-import { Quaternion, Vector3 } from 'three';
-import type { AssetFactory, CapeRig, HorseRig } from '../assets/AssetFactory';
+import { Matrix4, Quaternion, Vector3 } from 'three';
+import type { AssetFactory } from '../assets/AssetFactory';
+import { REST, type ArmRig, type CapeRig, type HorseRig } from '../assets/heroes';
 import { HORSE, PLAYER_START, TETHER } from '../core/Config';
 import { TAU, clamp, damp, lerp, smoothstep, wrapAngle } from '../core/MathUtils';
 import type { Boundary } from '../world/Boundary';
@@ -15,7 +16,7 @@ export interface HorseEvents {
   onLand(): void;
 }
 
-export type ArmPose = 'reins' | 'ready' | 'aim';
+export type ArmPose = 'reins' | 'ready' | 'aim' | 'bow';
 
 const IDLE: RiderInput = { throttle: 0, steer: 0, sprint: false, jump: false };
 const TROT = [0, Math.PI, Math.PI, 0] as const;
@@ -36,6 +37,10 @@ export class HorsePlayer {
   edge = 0;
   armPose: ArmPose = 'reins';
   readonly aimPoint = new Vector3();
+  /** 0..1: quanto a corda do arco está puxada. */
+  draw = 0;
+  /** Há flecha encaixada no arco? */
+  nocked = false;
 
   private verticalSpeed = 0;
   private exhausted = false;
@@ -50,6 +55,11 @@ export class HorsePlayer {
   private readonly ropeForce = new Vector3();
   private readonly n = new Vector3();
   private readonly q = new Quaternion();
+  private twist = 0;
+  private bowRaise = 0;
+  private readonly leftGoal = new Vector3();
+  private readonly rightGoal = new Vector3();
+  private readonly aimLocal = new Vector3();
   private readonly handWorld = new Vector3();
 
   constructor(
@@ -64,16 +74,21 @@ export class HorsePlayer {
     this.reset();
   }
 
-  reset(): void {
-    this.position.set(PLAYER_START.x, 0, PLAYER_START.z);
+  reset(): void { this.place(PLAYER_START.x, PLAYER_START.z, PLAYER_START.yaw); }
+
+  /** Coloca o cavaleiro parado em um ponto do mapa. */
+  place(x: number, z: number, yaw: number): void {
+    this.position.set(x, 0, z);
     this.position.y = this.terrain.heightAt(this.position.x, this.position.z);
     this.velocity.set(0, 0, 0);
-    this.yaw = PLAYER_START.yaw;
+    this.yaw = yaw;
     this.yawRate = this.speed = this.verticalSpeed = this.stumble = this.impactCooldown = 0;
     this.stamina = HORSE.STAMINA_MAX;
     this.grounded = true;
     this.exhausted = this.sprinting = false;
     this.armPose = 'reins';
+    this.draw = 0;
+    this.nocked = false;
     this.ropeForce.set(0, 0, 0);
     this.update(0.016, IDLE);
   }
@@ -82,7 +97,16 @@ export class HorsePlayer {
   addRopeForce(f: Vector3): void { this.ropeForce.add(f); }
 
   /** Posição da mão que segura a corda, em coordenadas do mundo. */
-  get hand(): Vector3 { return this.rig.hand.getWorldPosition(this.handWorld); }
+  get hand(): Vector3 { return this.rig.rightArm.hand.getWorldPosition(this.handWorld); }
+
+  /** Punho do arco, de onde as flechas saem. */
+  get bowHand(): Vector3 { return this.rig.leftArm.hand.getWorldPosition(this.handWorld); }
+
+  /** Susto ou pancada: perde o ritmo por um instante. */
+  stagger(seconds: number, keep: number): void {
+    this.stumble = Math.max(this.stumble, seconds);
+    this.speed *= keep;
+  }
 
   coast(dt: number): void { this.update(dt, IDLE); }
 
@@ -226,7 +250,7 @@ export class HorsePlayer {
   // ---------------------------------------------------------------- animação
 
   private animate(dt: number): void {
-    const { root, body, neck, head, legs, tail, rider, torso, riderHead } = this.rig;
+    const { root, body, hips, neck, neckTop, head, legs, tail, rider, torso, riderHead } = this.rig;
     const v = this.speed;
     const pace = Math.abs(v);
     const run = smoothstep(HORSE.TROT_SPEED * 0.9, HORSE.GALLOP_SPEED * 0.8, pace);
@@ -252,44 +276,61 @@ export class HorsePlayer {
 
     const ph = this.phase;
     const bob = lerp(0.028 * Math.abs(Math.sin(ph)), 0.085 * Math.sin(ph + 0.6), run) * move;
-    body.position.y = bob + 0.007 * Math.sin(t * 1.7) * (1 - move);
+    body.position.y = REST.BODY + bob + 0.007 * Math.sin(t * 1.7) * (1 - move);
     body.rotation.x = 0.075 * Math.sin(ph + 2.1) * run + (this.stumble > 0 ? 0.13 * Math.sin(this.stumble * 9) : 0);
     body.rotation.z = this.lean;
 
+    hips.rotation.x = -0.1 * Math.sin(ph + 1.2) * run;
+
+    const settle = 1 - Math.exp(-(this.grounded ? 34 : 13) * dt);
     legs.forEach((leg, i) => {
       const p = ph + lerp(TROT[i]!, GALLOP[i]!, run);
-      const swing = lerp(0.4, 0.74, run) * move;
-      const flex = lerp(0.85, 1.35, run) * move;
-      let a = -Math.sin(p) * swing;
-      let b = Math.max(0, Math.cos(p)) * flex;
+      const swing = -Math.sin(p) * lerp(0.36, 0.66, run) * move;
+      const lift = Math.max(0, Math.cos(p)) * lerp(0.72, 1.15, run) * move;
+      // Parado, uma traseira descansa na ponta do casco.
+      const rest = i === 1 ? (1 - move) * 0.16 : 0;
+      let pose: readonly number[] = leg.front
+        ? [swing - 0.22 * lift, 1.12 * lift, 0.55 * lift + Math.max(0, swing) * 0.5]
+        : [swing * 0.85 - 0.24 * lift - rest, 0.72 * lift + rest * 1.7, -0.78 * lift - rest * 1.3 - swing * 0.12, 0.62 * lift + rest * 2 + Math.max(0, swing) * 0.4];
       if (!this.grounded) {
-        const front = i > 1;
         const tuck = clamp(this.verticalSpeed / HORSE.JUMP_VELOCITY, -1, 1);
-        a = front ? -0.75 - tuck * 0.35 : 0.55 + tuck * 0.35;
-        b = front ? 1.25 + tuck * 0.5 : 0.65;
+        pose = leg.front ? [-0.72 - tuck * 0.3, 1.2 + tuck * 0.5, 0.5] : [0.4 + tuck * 0.3, 0.35 - tuck * 0.2, -0.3, 0.6];
       }
-      const k = 1 - Math.exp(-(this.grounded ? 34 : 13) * dt);
-      leg.upper.rotation.x = lerp(leg.upper.rotation.x, a, k);
-      leg.lower.rotation.x = lerp(leg.lower.rotation.x, b, k);
+      leg.joints.forEach((j, n) => { j.rotation.x = lerp(j.rotation.x, pose[n]!, settle); });
     });
 
-    neck.rotation.x = lerp(0.03 * Math.sin(t * 0.9), 0.24 + 0.11 * Math.sin(ph + 0.4), run) + 0.05 * Math.sin(ph * 2) * move * (1 - run);
-    neck.rotation.y = damp(neck.rotation.y, this.yawRate * 0.17, 6, dt);
-    head.rotation.x = -neck.rotation.x * 0.55 + 0.04 * Math.sin(t * 0.7 + 1);
+    neck.rotation.x = lerp(0.03 * Math.sin(t * 0.9), 0.2 + 0.09 * Math.sin(ph + 0.4), run) + 0.04 * Math.sin(ph * 2) * move * (1 - run);
+    neck.rotation.y = damp(neck.rotation.y, this.yawRate * 0.12, 6, dt);
+    neckTop.rotation.x = neck.rotation.x * 0.35;
+    neckTop.rotation.y = neck.rotation.y * 0.7;
+    head.rotation.x = -neck.rotation.x * 0.7 + 0.04 * Math.sin(t * 0.7 + 1);
 
     tail.forEach((seg, i) => {
-      const lift = i === 0 ? lerp(0.22, 1.15, run) + 0.08 * Math.sin(ph) * run : lerp(-0.04, 0.09, run);
+      const lift = i === 0 ? lerp(0.12, 0.95, run) + 0.08 * Math.sin(ph) * run : lerp(-0.02, 0.07, run);
       seg.rotation.x = lift + 0.1 * Math.sin(ph - i * 0.9) * run;
-      seg.rotation.z = (0.1 * Math.sin(t * 1.3 - i * 0.7) + 0.1 * Math.sin(t * 5 - i) * run) - this.yawRate * 0.1;
+      seg.rotation.z = (0.07 * Math.sin(t * 1.3 - i * 0.7) + 0.08 * Math.sin(t * 5 - i) * run) - this.yawRate * 0.1;
     });
+    this.rig.pace.value = clamp(pace / HORSE.SPRINT_SPEED, 0, 1);
 
-    rider.position.y = 1.84 + 0.055 * Math.max(0, Math.sin(ph + 1.1)) * move;
-    torso.rotation.x = lerp(0.03, 0.4, run) + 0.05 * Math.sin(ph + 0.4) * run - this.pitch * 0.35;
-    torso.rotation.z = -this.lean * 0.4;
-    riderHead.rotation.x = -torso.rotation.x * 0.75;
-    riderHead.rotation.y = damp(riderHead.rotation.y, this.yawRate * 0.28, 5, dt);
-    this.animateArm(dt);
+    rider.position.y = REST.RIDER - REST.BODY + 0.05 * Math.max(0, Math.sin(ph + 1.1)) * move;
+    this.bowRaise = damp(this.bowRaise, this.armPose === 'bow' ? 1 : 0, 9, dt);
+    const lean = (lerp(0.04, 0.4, run) + 0.05 * Math.sin(ph + 0.4) * run - this.pitch * 0.35) * (1 - 0.65 * this.bowRaise);
+    // De arco armado, o ombro esquerdo vai à frente e o tronco gira para o alvo.
+    let turn = 0;
+    if (this.armPose === 'bow') turn = clamp(this.bearingTo(this.aimPoint) - 0.62, -1.35, 1.1);
+    else if (this.armPose === 'aim') turn = clamp(this.bearingTo(this.aimPoint) * 0.5, -0.9, 0.9);
+    this.twist = damp(this.twist, turn, 9, dt);
+    torso.rotation.set(lean, this.twist, -this.lean * 0.4, 'YXZ');
+    riderHead.rotation.x = -lean * 0.75;
+    const gaze = this.armPose === 'reins' ? this.yawRate * 0.28 : clamp(this.bearingTo(this.aimPoint) - this.twist, -1.1, 1.1);
+    riderHead.rotation.y = damp(riderHead.rotation.y, gaze, 8, dt);
+    this.animateArms(dt);
     this.animateCape(dt, this.rig.cape, pace);
+  }
+
+  /** Ângulo até um ponto do mundo, relativo à frente do cavalo; positivo = esquerda. */
+  private bearingTo(p: Vector3): number {
+    return wrapAngle(Math.atan2(p.x - this.position.x, p.z - this.position.z) - this.yaw);
   }
 
   private emitHoofs(from: number, to: number, run: number, pace: number): void {
@@ -307,22 +348,46 @@ export class HorsePlayer {
     }
   }
 
-  private animateArm(dt: number): void {
-    const { ropeArm, noose, torso } = this.rig;
-    const before = this.q.copy(ropeArm.quaternion);
-    if (this.armPose === 'aim') {
-      ropeArm.lookAt(this.aimPoint);
+  private animateArms(dt: number): void {
+    const { torso, leftArm, rightArm, noose, bow, bowOnBack, nockedArrow } = this.rig;
+    torso.updateWorldMatrix(true, false);
+    const aim = torso.worldToLocal(this.aimLocal.copy(this.aimPoint));
+    // Rédeas: as mãos ficam presas ao colo, não ao tronco que balança.
+    const reins = (v: Vector3, side: number): Vector3 => v.set(0.055 * side, 0.1, 0.36).sub(torso.position).applyQuaternion(this.q.copy(torso.quaternion).invert());
+    reins(this.leftGoal, 1);
+    reins(this.rightGoal, -1);
+
+    const bowing = this.armPose === 'bow';
+    bow.visible = this.bowRaise > 0.25;
+    bowOnBack.visible = !bow.visible;
+    nockedArrow.visible = bowing && this.nocked;
+    if (bowing) {
+      const from = LEFT_SHOULDER;
+      this.leftGoal.subVectors(aim, from).normalize();
+      lookRotation(BOW_TURN, this.leftGoal, UP);
+      this.leftGoal.multiplyScalar(0.55).add(from);
+      this.rightGoal.set(0, 0, -0.17 - this.draw * 0.4).applyQuaternion(BOW_TURN).add(this.leftGoal);
+    } else if (this.armPose === 'aim') {
+      this.rightGoal.subVectors(aim, RIGHT_SHOULDER).normalize().multiplyScalar(0.53).add(RIGHT_SHOULDER);
     } else if (this.armPose === 'ready') {
       const s = this.time * 9;
-      ropeArm.rotation.set(-1.2 + 0.16 * Math.sin(s), 0.12 + 0.2 * Math.cos(s), 0);
-    } else {
-      ropeArm.rotation.set(0.75, 0.42, 0);
+      this.rightGoal.set(-0.34 + 0.07 * Math.cos(s), 0.9, 0.1 + 0.07 * Math.sin(s));
     }
-    ropeArm.quaternion.slerpQuaternions(before, ropeArm.quaternion.clone(), 1 - Math.exp(-12 * dt));
+    const k = 1 - Math.exp(-(bowing ? 20 : this.armPose === 'reins' && this.bowRaise < 0.1 ? 26 : 12) * dt);
+    bendArm(leftArm, LEFT_SHOULDER, this.leftGoal, LEFT_POLE, k);
+    bendArm(rightArm, RIGHT_SHOULDER, this.rightGoal, bowing ? DRAW_POLE : RIGHT_POLE, k);
+    if (bow.visible) {
+      this.q.copy(leftArm.upper.quaternion).multiply(leftArm.fore.quaternion).invert();
+      if (!bowing) lookRotation(BOW_TURN, AHEAD, UP);
+      bow.quaternion.copy(this.q).multiply(BOW_TURN);
+      this.rig.setBowPull(this.draw);
+      nockedArrow.position.z = -0.16 - this.draw * 0.4;
+    }
+
     noose.visible = this.armPose === 'ready';
     if (noose.visible) {
       const s = this.time * 9;
-      noose.position.set(-0.24 + 0.16 * Math.cos(s), 1.24, 0.2 + 0.16 * Math.sin(s));
+      noose.position.set(-0.34 + 0.16 * Math.cos(s), 1.0, 0.1 + 0.16 * Math.sin(s));
       noose.rotation.set(0.16 * Math.sin(s), s, 0.16 * Math.cos(s));
       noose.quaternion.premultiply(this.q.copy(torso.quaternion).invert().slerp(IDENTITY, 0.4));
     }
@@ -357,3 +422,46 @@ export class HorsePlayer {
 }
 
 const IDENTITY = new Quaternion();
+const UP = new Vector3(0, 1, 0);
+const AHEAD = new Vector3(0, 0, 1);
+const LEFT_SHOULDER = new Vector3(REST.SHOULDER_X, REST.SHOULDER_Y, 0);
+const RIGHT_SHOULDER = new Vector3(-REST.SHOULDER_X, REST.SHOULDER_Y, 0);
+const LEFT_POLE = new Vector3(0.7, -1, -0.25).normalize();
+const RIGHT_POLE = new Vector3(-0.7, -1, -0.25).normalize();
+/** Cotovelo alto e para fora enquanto puxa a corda do arco. */
+const DRAW_POLE = new Vector3(-1, 0.15, -0.3).normalize();
+const BOW_TURN = new Quaternion();
+const BASIS = new Matrix4();
+const X = new Vector3();
+const Y = new Vector3();
+const ELBOW = new Vector3();
+const REACH = new Vector3();
+const BEND = new Vector3();
+const UPPER_TURN = new Quaternion();
+const FORE_TURN = new Quaternion();
+
+/** Rotação que leva +Z até `dir`, com +Y o mais perto possível de `up`. */
+function lookRotation(out: Quaternion, dir: Vector3, up: Vector3): Quaternion {
+  X.crossVectors(up, dir);
+  if (X.lengthSq() < 1e-6) X.set(1, 0, 0);
+  X.normalize();
+  return out.setFromRotationMatrix(BASIS.makeBasis(X, Y.crossVectors(dir, X), dir));
+}
+
+/** Cinemática inversa de dois ossos, no espaço do tronco. */
+function bendArm(arm: ArmRig, shoulder: Vector3, goal: Vector3, pole: Vector3, k: number): void {
+  const u: number = REST.UPPER_ARM;
+  const f: number = REST.FOREARM;
+  REACH.subVectors(goal, shoulder);
+  const d = clamp(REACH.length(), 0.12, u + f - 0.004);
+  REACH.normalize();
+  BEND.copy(pole).addScaledVector(REACH, -pole.dot(REACH)).normalize();
+  const c = clamp((u * u + d * d - f * f) / (2 * u * d), -1, 1);
+  ELBOW.copy(REACH).multiplyScalar(u * c).addScaledVector(BEND, u * Math.sqrt(1 - c * c));
+  REACH.multiplyScalar(d).sub(ELBOW).normalize();
+  ELBOW.normalize();
+  lookRotation(UPPER_TURN, ELBOW, UP);
+  lookRotation(FORE_TURN, REACH, UP);
+  arm.upper.quaternion.slerp(UPPER_TURN, k);
+  arm.fore.quaternion.slerp(FORE_TURN.premultiply(UPPER_TURN.invert()), k);
+}

@@ -109,6 +109,8 @@ export const TETHER = {
   BURST_TENSION: 40,
   RISE_RATE: 2.6,
   FALL_RATE: 1.5,
+  /** Metros por segundo em que a corda solta no arremesso é recolhida. */
+  REEL_IN: 6,
   SNAG_GRACE: 0.6,
   SNAG_TENSION_RATE: 85,
   HIT_TENSION_BASE: 26,
@@ -117,6 +119,60 @@ export const TETHER = {
   MIN_CLEARANCE: 3,
   ESCAPE_MIN: 5,
   ESCAPE_MAX: 8,
+} as const;
+
+export const PLAYER = {
+  HEALTH: 100,
+  /** Segundos sem levar dano até a vida começar a voltar. */
+  REGEN_DELAY: 6,
+  REGEN: 9,
+  FALL_TIME: 4.2,
+  RESPAWN: { x: 0, z: 40 },
+} as const;
+
+export const BOW = {
+  RANGE: 95,
+  DRAW_TIME: 0.75,
+  REARM: 0.32,
+  SPEED: 130,
+  SPEED_MIN: 70,
+  DAMAGE: 24,
+  DAMAGE_MIN: 8,
+  /** Meio-ângulo (rad) em que a mira ajuda a flecha. */
+  LOCK_CONE: 0.17,
+  LOCK_KEEP_CONE: 0.22,
+  LOCK_TIME: 0.1,
+  /** Curva máxima da flecha assistida, em rad/s. */
+  HOMING: 0.9,
+  HIT_RADIUS: 1.25,
+  GRAVITY: 7,
+  LIFE: 2.4,
+  POOL: 24,
+  ARROW_SCALE: 1.5,
+} as const;
+
+export const FIRE = {
+  AGGRO: 62,
+  /** Aviso, com a boca acesa, antes de cada sopro. */
+  TELEGRAPH: 0.9,
+  FIRST_DELAY: 1.2,
+  RADIUS: 4.2,
+  DAMAGE: 24,
+  BURN_RADIUS: 2.8,
+  BURN_DAMAGE: 9,
+  BURN_TIME: 4,
+  POOL: 9,
+} as const;
+
+export const WEAKNESS = {
+  /** Abaixo desta fração da vida a criatura já pode ser laçada. */
+  THRESHOLD: 0.3,
+  /** Flechas nunca matam: a vida para aqui. */
+  FLOOR: 0.06,
+  /** Vida recuperada quando rompe a corda e foge. */
+  ESCAPE_HEALTH: 0.55,
+  SPEED: 0.62,
+  ALTITUDE: 0.68,
 } as const;
 
 export type CreatureKind = 'menor' | 'agil';
@@ -138,6 +194,12 @@ export interface CreatureStats {
   readonly burstEvery: number;
   readonly burstLength: number;
   readonly voicePitch: number;
+  readonly health: number;
+  readonly fireEvery: number;
+  readonly fireballs: number;
+  readonly fireSpeed: number;
+  /** 0 = mira onde o cavaleiro está, 1 = onde ele vai estar. */
+  readonly fireLead: number;
 }
 
 export const CREATURES: Record<CreatureKind, CreatureStats> = {
@@ -146,12 +208,14 @@ export const CREATURES: Record<CreatureKind, CreatureStats> = {
     scale: 1.55, cruiseSpeed: 12, orbitRadius: 34, altitude: 13, altitudeSwing: 2,
     weave: 0, weaveRate: 0, flee: 0,
     pull: 6, burst: 7, burstEvery: 6.5, burstLength: 1.3, voicePitch: 1.15,
+    health: 260, fireEvery: 3.4, fireballs: 1, fireSpeed: 32, fireLead: 0.85,
   },
   agil: {
     name: 'Criatura Alada Ágil',
     scale: 1.7, cruiseSpeed: 18, orbitRadius: 46, altitude: 15, altitudeSwing: 4,
     weave: 13, weaveRate: 1.15, flee: 5,
     pull: 9, burst: 13, burstEvery: 4.6, burstLength: 1.6, voicePitch: 0.92,
+    health: 380, fireEvery: 3.2, fireballs: 3, fireSpeed: 38, fireLead: 1,
   },
 };
 

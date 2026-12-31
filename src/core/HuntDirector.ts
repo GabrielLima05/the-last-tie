@@ -5,7 +5,7 @@ import type { HorsePlayer } from '../entities/HorsePlayer';
 import type { RopeTether } from '../entities/RopeTether';
 import type { BeaconZone } from '../world/BeaconZone';
 import type { Terrain } from '../world/Terrain';
-import { ALTAR, HUNTS, LASSO, LASSO_MAX_RANGE } from './Config';
+import { ALTAR, BOW, HUNTS, LASSO, LASSO_MAX_RANGE } from './Config';
 
 export type LockState = 'none' | 'near' | 'locked';
 
@@ -55,6 +55,9 @@ export class HuntDirector {
     this.begin();
   }
 
+  /** Laço só quando a criatura já cedeu; até lá, arco. */
+  get mode(): 'bow' | 'lasso' { return this.creature?.huntable && !this.creature.weak ? 'bow' : 'lasso'; }
+
   setBeacon(on: boolean): void {
     const hunt = HUNTS[this.delivered];
     if (hunt) this.zones[hunt.zone]!.active = on;
@@ -64,19 +67,23 @@ export class HuntDirector {
     const c = this.creature;
     const before = this.lock;
     this.lock = 'none';
-    if (c?.catchable && this.rope.ready) {
-      const collar = c.collar;
+    const bow = this.mode === 'bow';
+    if (c && (bow ? this.rope.state === 'idle' : c.catchable && this.rope.ready)) {
+      const collar = bow ? c.position : c.collar;
+      const [range, cone, keep, time] = bow
+        ? [BOW.RANGE, BOW.LOCK_CONE, BOW.LOCK_KEEP_CONE, BOW.LOCK_TIME]
+        : [LASSO_MAX_RANGE, LASSO.LOCK_CONE, LASSO.LOCK_KEEP_CONE, LASSO.LOCK_TIME];
       const distance = horse.hand.distanceTo(collar);
-      if (distance <= LASSO_MAX_RANGE) {
+      if (distance <= range) {
         this.lock = 'near';
         const angle = this.toTarget.subVectors(collar, eye).angleTo(forward);
-        if (angle < (before === 'locked' ? LASSO.LOCK_KEEP_CONE : LASSO.LOCK_CONE)) this.lockTime += dt;
+        if (angle < (before === 'locked' ? keep : cone)) this.lockTime += dt;
         else this.lockTime = 0;
-        if (this.lockTime >= LASSO.LOCK_TIME) this.lock = 'locked';
+        if (this.lockTime >= time) this.lock = 'locked';
       }
     }
     if (this.lock === 'none') this.lockTime = 0;
-    if (this.lock === 'locked' && before !== 'locked') this.onLock?.();
+    if (!bow && this.lock === 'locked' && before !== 'locked') this.onLock?.();
   }
 
   /** O cavaleiro trouxe a criatura presa para dentro do círculo? */

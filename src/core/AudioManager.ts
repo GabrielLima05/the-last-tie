@@ -88,6 +88,45 @@ export class AudioManager {
 
   throwLasso(): void { this.sweep(420, 2400, 0.34, 0.32); }
 
+  drawBow(): void {
+    this.sweep(300, 760, 0.5, 0.07);
+    this.tone(92, 148, 0.42, 0.05, 'sawtooth', 0.1);
+  }
+
+  releaseBow(power: number): void {
+    this.tone(330, 92, 0.16, 0.16 + 0.16 * power, 'triangle', 0.2);
+    this.sweep(2600, 700, 0.26, 0.1 + 0.14 * power);
+  }
+
+  arrowHit(): void {
+    this.tone(210, 74, 0.12, 0.42, 'triangle', 0.15);
+    this.burst(1900, 1.6, 0.07, 0.3, 0.15);
+  }
+
+  inhale(): void { this.sweep(180, 1500, 0.95, 0.2); }
+
+  spit(): void {
+    this.sweep(1300, 190, 0.75, 0.42);
+    this.tone(120, 46, 0.5, 0.32, 'sawtooth', 0.4);
+  }
+
+  explosion(near: number): void {
+    this.tone(88, 26, 0.7, 0.75 * near, 'sine', 0.4);
+    this.burst(320, 0.6, 0.45, 0.65 * near, 0.4);
+    this.burst(1500, 0.7, 0.2, 0.22 * near, 0.3);
+  }
+
+  hurt(): void {
+    this.tone(170, 62, 0.3, 0.4, 'sawtooth', 0.25);
+    this.burst(620, 1.2, 0.14, 0.4, 0.2);
+  }
+
+  /** A criatura cedeu: duas notas que abrem o caminho do laço. */
+  weakened(): void {
+    this.tone(440, 438, 1.4, 0.1, 'sine', 0.7);
+    this.tone(659, 656, 1.6, 0.09, 'sine', 0.7, 0.18);
+  }
+
   latch(): void {
     this.tone(190, 70, 0.28, 0.45, 'triangle', 0.3);
     this.burst(1400, 2, 0.1, 0.35, 0.3);
